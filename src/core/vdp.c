@@ -185,11 +185,13 @@ uint32_t vdp_tile_ver[2048];
 int vdp_stats_on;
 
 static uint32_t vram_epoch;   /* (counts every write to VRAM: copies of the sprite table follow it) */
-static uint32_t vram_epoch_nosat;   /* (... but the sprite table's: lines drawn follow it, and their sprites) */
+static uint32_t vram_epoch_nosat;   /* (VRAM changed as a whole: loaded, reset - every line drawn again) */
+static uint32_t vram_writes_nosat;  /* (writes outside the sprite table: none, no line's cells or tiles changed) */
 
 void vdp_tiles_all_dirty(void)
 {
     vram_epoch++;
+    vram_writes_nosat++;
     vram_epoch_nosat++;
     memset(vdp_tile_dirty, 1, sizeof vdp_tile_dirty);
     memset(vdp_tile_dirty_gpu, 1, sizeof vdp_tile_dirty_gpu);
@@ -198,7 +200,7 @@ void vdp_tiles_all_dirty(void)
 void vdp_tile_written(uint32_t a)
 {
     vram_epoch++;
-    vram_epoch_nosat++;
+    vram_writes_nosat++;
     vdp_tile_dirty[(a & 0xFFFF) >> 5] = 1;
     vdp_tile_dirty_gpu[(a & 0xFFFF) >> 5] = 1;
     vdp_tile_ver[(a & 0xFFFF) >> 5]++;
@@ -214,7 +216,11 @@ static void stat_write(uint32_t a)
     vdp_tile_dirty_gpu[a >> 5] = 1;
     vdp_tile_ver[a >> 5]++;
     uint32_t hs = (uint32_t)(vdp_reg[13] & 0x3F) << 10;
-    if (!(a >= sat && a < sat + 0x280)) vram_epoch_nosat++;
+    {
+        /* (the table where the VDP reads it: in H40 on a 1K boundary) */
+        uint32_t t = (vdp_reg[12] & 0x81) ? sat & 0xFC00u : sat;
+        if (!(a >= t && a < t + 0x280)) vram_writes_nosat++;
+    }
     if (a >= sat && a < sat + 0x280) vdp_sat_changes++;
     else if (!(a >= hs && a < hs + 0x380 && !(vdp_reg[11] & 3))) vdp_vram_changes++;
     /* (the scroll table in full-screen scroll mode: not counted, its values are in
@@ -434,6 +440,18 @@ static void tile_lut_init(void)
 }
 
 /* all 8 pixels of a tile row at o (flips as the entry says) */
+/* What the line being drawn reads (the line cache, vdp_render_line): the name
+ * table words of its cells and its sprites' tiles. */
+#define REC_EA_MAX   192
+#define REC_TILE_MAX 128
+static uint16_t rec_ea[VDP_HEIGHT][REC_EA_MAX], rec_tile[VDP_HEIGHT][REC_TILE_MAX];
+static uint16_t rec_n_ea[VDP_HEIGHT], rec_n_tile[VDP_HEIGHT];
+static uint8_t rec_over[VDP_HEIGHT];
+static uint64_t rec_cols[VDP_HEIGHT];   /* (the colours it shows) */
+static int rec_line = -1;
+#define REC_EA(ea) do { if (rec_line >= 0) { if (rec_n_ea[rec_line] < REC_EA_MAX) rec_ea[rec_line][rec_n_ea[rec_line]++] = (uint16_t)(ea); else rec_over[rec_line] = 1; } } while (0)
+#define REC_TILE(t) do { if (rec_line >= 0) { if (rec_n_tile[rec_line] < REC_TILE_MAX) rec_tile[rec_line][rec_n_tile[rec_line]++] = (uint16_t)(t); else rec_over[rec_line] = 1; } } while (0)
+
 static inline void tile_row8(uint8_t *o, uint32_t entry, int row)
 {
     const uint8_t *lut = tile_lut[((entry >> 13) & 4) | ((entry >> 13) & 3)];
@@ -483,6 +501,7 @@ static void render_plane(uint8_t *out, int line, int width, uint32_t base, int h
         uint8_t *o = out - 8 + (hscroll & 7);
         for (col = -1; col <= width / 8; col++, o += 8, tx = (tx + 1) & (pw - 1)) {
             uint32_t ea = (rowbase + (uint32_t)tx * 2) & 0xFFFF;
+            REC_EA(ea);
             tile_row8(o, ((uint32_t)vdp_vram[ea] << 8) | vdp_vram[ea + 1], row);
         }
         return;
@@ -502,6 +521,7 @@ static void render_plane(uint8_t *out, int line, int width, uint32_t base, int h
         tx = (col - (hscroll >> 3)) & (pw - 1);
         ty = y >> 3;
         ea = (base + (uint32_t)(ty * pw + tx) * 2) & 0xFFFF;
+        REC_EA(ea);
         entry = ((uint32_t)vdp_vram[ea] << 8) | vdp_vram[ea + 1];
         if (full) tile_row8(out + sx, entry, y & 7);
         else {
@@ -524,6 +544,7 @@ static void render_window(uint8_t *out, int line, int width, int x_from, int x_t
     for (col = x_from / 8; col < x_to / 8; col++) {
         uint32_t ea = (base + (uint32_t)((line >> 3) * pw + col) * 2) & 0xFFFF;
         uint32_t entry = ((uint32_t)vdp_vram[ea] << 8) | vdp_vram[ea + 1];
+        REC_EA(ea);
         draw_tile_row(out, col * 8, entry, line & 7, width);
     }
 }
@@ -609,6 +630,7 @@ static void render_sprites(uint8_t *out, int line, int width)
                     uint32_t entry = (attr & 0xF800) | (tile & 0x7FF);
                     uint8_t tmp[8];
                     int i;
+                    REC_TILE(tile & 0x7FF);
                     /* row already flipped at sprite level; draw unflipped vertically */
                     tile_row8(tmp, entry & ~0x1000u, row & 7);
                     for (i = 0; i < 8; i++) {
@@ -633,17 +655,66 @@ static void render_sprites(uint8_t *out, int line, int width)
 int (*vdp_line_wanted)(int line);
 int vdp_lines_skipped;
 
+/* The colours a line was drawn with, as they are now: its palette lines', and
+ * the backdrop's */
+static uint32_t line_colours(int line)
+{
+    uint32_t h = 2166136261u ^ palette_rgb[vdp_reg[7] & 0x3F];
+    uint64_t m = rec_cols[line];
+    while (m) {
+        int i = __builtin_ctzll(m);
+        h = (h ^ palette_rgb[i] ^ ((uint32_t)i << 24)) * 16777619u;
+        m &= m - 1;
+    }
+    return h;
+}
+
+static int lines_alike_but_colours(const VdpLineState *a, const VdpLineState *b)
+{
+    return a->on == b->on && !memcmp(a->reg, b->reg, sizeof a->reg) && a->hsa == b->hsa && a->hsb == b->hsb &&
+           a->vsa == b->vsa && a->vsb == b->vsb;
+}
+
+/* What a line was drawn from in VRAM, as it is now: the cells it read (their
+ * entries and their tiles' versions), its sprites' tiles, its scrolling. */
+static uint32_t line_deps(int line)
+{
+    uint32_t h = 2166136261u, hsaddr, hsbase = (uint32_t)(vdp_reg[13] & 0x3F) << 10;
+    int i;
+    switch (vdp_reg[11] & 3) {
+    case 0: hsaddr = hsbase; break;
+    case 2: hsaddr = hsbase + (uint32_t)(line & ~7) * 4; break;
+    case 3: hsaddr = hsbase + (uint32_t)line * 4; break;
+    default: hsaddr = hsbase + (uint32_t)(line & 7) * 4; break;
+    }
+    hsaddr &= 0xFFFF;
+    h = (h ^ (((uint32_t)vdp_vram[hsaddr] << 24) | ((uint32_t)vdp_vram[hsaddr + 1] << 16) |
+              ((uint32_t)vdp_vram[(hsaddr + 2) & 0xFFFF] << 8) | vdp_vram[(hsaddr + 3) & 0xFFFF])) * 16777619u;
+    for (i = 0; i < rec_n_ea[line]; i++) {
+        uint32_t ea = rec_ea[line][i], e = ((uint32_t)vdp_vram[ea] << 8) | vdp_vram[(ea + 1) & 0xFFFF];
+        h = (h ^ e) * 16777619u;
+        h = (h ^ vdp_tile_ver[e & 0x7FF]) * 16777619u;
+    }
+    for (i = 0; i < rec_n_tile[line]; i++) h = (h ^ vdp_tile_ver[rec_tile[line][i]] ^ ((uint32_t)i << 20)) * 16777619u;
+    return h;
+}
+
 /* Each line as last drawn: what it was drawn with. A line whose registers,
  * scrolling, colours, VRAM and overlays are as they were is in the frame buffer
  * already (menus and screens held still, the present list's rows). */
 static struct {
     VdpLineState st;
-    uint32_t epoch, ovl, cram, spr;
+    uint32_t epoch, ovl, cram, spr, deps, colours, writes;
     uint16_t vs[40];
     int width;
     uint8_t valid;
 } line_cache[VDP_HEIGHT];
 int vdp_line_cache_hits;
+#ifdef TJE_LINE_CACHE_VERIFY
+#include <stdio.h>
+static int line_verify;
+static uint32_t verify_px[VDP_MAX_WIDTH];
+#endif
 uint32_t vdp_line_gen[VDP_HEIGHT];   /* (counts each line's changes in the frame buffer) */
 
 int vdp_lines_alike(const VdpLineState *a, const VdpLineState *b)
@@ -708,10 +779,18 @@ void vdp_render_line(int line)
         /* (drawn already, from the same) */
         typeof(line_cache[0]) *c = &line_cache[line];
         uint32_t spr = line_sprites_sig(line, width);
-        if (c->valid && c->epoch == vram_epoch_nosat && c->spr == spr && c->ovl == overlay_ver && c->cram == cram_ver32 && c->width == width &&
-            vdp_lines_alike(&c->st, &vdp_lines[line]) && !memcmp(c->vs, vdp_vsram, sizeof c->vs)) {
+        if (c->valid && c->epoch == vram_epoch_nosat && c->spr == spr && c->ovl == overlay_ver && c->width == width &&
+            lines_alike_but_colours(&c->st, &vdp_lines[line]) && !memcmp(c->vs, vdp_vsram, sizeof c->vs) &&
+            (c->cram == cram_ver32 || c->colours == line_colours(line)) &&
+            (c->writes == vram_writes_nosat || c->deps == line_deps(line))) {
             vdp_line_cache_hits++;
+            c->cram = cram_ver32;
+            c->writes = vram_writes_nosat;
+#ifdef TJE_LINE_CACHE_VERIFY
+            line_verify = 1;   /* (tests: drawn anyway, and compared) */
+#else
             return;
+#endif
         }
         c->st = vdp_lines[line];
         c->epoch = vram_epoch_nosat;
@@ -721,7 +800,15 @@ void vdp_render_line(int line)
         c->width = width;
         memcpy(c->vs, vdp_vsram, sizeof c->vs);
         c->valid = 1;
+#ifdef TJE_LINE_CACHE_VERIFY
+        if (line_verify) memcpy(verify_px, fb, sizeof verify_px);
+        else
+#endif
         vdp_line_gen[line]++;
+        rec_line = line;
+        rec_n_ea[line] = rec_n_tile[line] = 0;
+        rec_over[line] = 0;
+        rec_cols[line] = 0;
     }
     switch (hsmode) {
     case 0: hsaddr = hsbase; break;
@@ -796,10 +883,37 @@ void vdp_render_line(int line)
             uint8_t s = ls[x], ab = la[x];
             if ((s & PIX_OPAQUE) && ((s & PIX_PRIO) || (ab & (PIX_OPAQUE | PIX_PRIO)) != (PIX_OPAQUE | PIX_PRIO))) la[x] = s;
         }
-        for (x = 0; x < width; x++) fb[x] = pal256[la[x]];
+        if (rec_line == line) {
+            /* (and which colours it shows: the line cache follows only those) */
+            uint64_t used = 0;
+            for (x = 0; x < width; x++) {
+                uint8_t c = la[x];
+                fb[x] = pal256[c];
+                if (c & PIX_OPAQUE) used |= 1ull << (c & 0x3F);
+            }
+            rec_cols[line] = used;
+        } else
+            for (x = 0; x < width; x++) fb[x] = pal256[la[x]];
     }
     for (; x < VDP_MAX_WIDTH; x++) fb[x] = 0;
     draw_overlays(fb, line, width);
+    if (rec_line == line) {
+        /* (what it was drawn from, for the next time) */
+        line_cache[line].deps = line_deps(line);
+        line_cache[line].colours = line_colours(line);
+        line_cache[line].writes = vram_writes_nosat;
+        if (rec_over[line]) line_cache[line].valid = 0;
+        rec_line = -1;
+    }
+#ifdef TJE_LINE_CACHE_VERIFY
+    if (line_verify) {
+        if (memcmp(verify_px, fb, sizeof verify_px)) {
+            fprintf(stderr, "line cache: line %d kept but not the same\n", line);
+            vdp_line_gen[line]++;
+        }
+        line_verify = 0;
+    }
+#endif
 }
 
 /* ---- snapshots ---------------------------------------------------------- */
