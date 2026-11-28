@@ -443,9 +443,45 @@ paced:
         uint32_t hash = 2166136261u;
         int x, y;
         if (!hf) hf = fopen(getenv("TJE_PICHASH"), "w");
+        if (!pixels && gameview_last_list()) {
+            /* (the picture drawn as a list: drawn here as the GPU would) */
+            static uint32_t *hp;
+            const ViewList *vl = gameview_last_list();
+            if (getenv("TJE_STAMP_CHECK")) {
+                /* (tests) overlays kept by their stamps, as the PSP keeps them: one
+                 * shown with the stamp of the last frame's in its place is drawn
+                 * from the copy made then */
+                static ViewList cp;
+                static VlOverlay was[VL_MAX_OVERLAYS];
+                static uint32_t *kept[VL_MAX_OVERLAYS];
+                int k;
+                memcpy(&cp, vl, sizeof cp);
+                for (k = 0; k < cp.noverlays; k++) {
+                    VlOverlay *o = &cp.overlays[k];
+                    int w = o->tile_w ? o->tile_w : o->w, h = o->tile_w ? o->tile_h : o->h, r;
+                    if (!kept[k]) kept[k] = (uint32_t *)malloc(sizeof(uint32_t) * GAMEVIEW_MAX_W * GAMEVIEW_MAX_H);
+                    if (!(o->stamp && was[k].stamp == o->stamp && was[k].px == o->px && was[k].pitch == o->pitch &&
+                          was[k].keyed == o->keyed && was[k].w == o->w && was[k].h == o->h && was[k].tile_w == o->tile_w))
+                        for (r = 0; r < h; r++) memcpy(kept[k] + (size_t)r * w, o->px + (size_t)r * o->pitch, sizeof(uint32_t) * (size_t)w);
+                    was[k] = *o;
+                    o->px = kept[k];
+                    o->pitch = w;
+                }
+                for (; k < VL_MAX_OVERLAYS; k++) was[k].stamp = 0;
+                vl = &cp;
+            }
+            if (!hp) hp = (uint32_t *)malloc(sizeof(uint32_t) * GAMEVIEW_MAX_W * GAMEVIEW_MAX_H);
+            if (hp) {
+                viewlist_render_soft(vl, hp, GAMEVIEW_MAX_W);
+                for (y = 0; y < vl->h; y++)
+                    for (x = 0; x < vl->w; x++) hash = (hash ^ (hp[(size_t)y * GAMEVIEW_MAX_W + x] & 0xFFFFFF)) * 16777619u;
+                if (hf) fprintf(hf, "%u %dx%d %08X L\n", frame, vl->w, vl->h, hash);
+            }
+        } else if (pixels) {
         for (y = 0; y < height; y++)
             for (x = 0; x < width; x++) hash = (hash ^ (pixels[(size_t)y * pitch + x] & 0xFFFFFF)) * 16777619u;
         if (hf) fprintf(hf, "%u %dx%d %08X\n", frame, width, height, hash);
+        }
     }
     viewdiag_frame(pixels, width, height, pitch);
     if (getenv("TJE_GV_REASONS")) {

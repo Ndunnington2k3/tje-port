@@ -78,6 +78,7 @@ typedef struct {
 } VdpLineState;
 extern VdpLineState vdp_lines[VDP_HEIGHT];
 extern uint16_t vdp_cram_version;   /* counts CRAM writes */
+extern uint32_t vdp_line_gen[];     /* counts each line's changes in the frame buffer (vdp_render_line) */
 extern uint32_t vdp_vram_changes;   /* counts VRAM writes outside the sprite table (tiles, planes) */
 extern uint32_t vdp_sat_changes;    /* counts writes to the sprite table */
 /* Same values on both lines (drawn alike)? */

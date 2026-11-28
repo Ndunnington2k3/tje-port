@@ -155,18 +155,48 @@ void genesis_check_interrupts(void)
     }
 }
 
+/* (tests: TJE_FRAMETIME=file - each frame's time in microseconds: the machine's
+ * (the game's code and the hooks), then the picture's (the views)) */
+#ifndef __PSP__
+#include <time.h>
+static uint64_t ft_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+#endif
+
 static void present_frame(void)
 {
     const uint32_t *px;
     int w, h, pitch;
     int got;
+#ifndef __PSP__
+    static FILE *ft;
+    static int ft_on = -1;
+    static uint64_t ft_last;
+    uint64_t t0 = 0;
+    if (ft_on < 0) { const char *f = getenv("TJE_FRAMETIME"); ft_on = f != NULL; if (f) ft = fopen(f, "w"); }
+    if (ft_on) t0 = ft_now();
+#endif
     PROF_PUSH(PROF_VIEW);
     got = picture_source && picture_source(&px, &w, &h, &pitch);
     PROF_POP();
+#ifndef __PSP__
+    if (ft_on && ft) {
+        static unsigned n;
+        uint64_t t1 = ft_now();
+        fprintf(ft, "%u %u %u\n", n++, ft_last ? (unsigned)(t0 - ft_last) : 0u, (unsigned)(t1 - t0));
+    }
+#endif
     PROF_PUSH(PROF_PRESENT);
     if (got) plat_present(px, w, h, pitch);
     else plat_present(vdp_framebuffer(), vdp_width(), VDP_HEIGHT, VDP_FB_PITCH);
     PROF_POP();
+#ifndef __PSP__
+    if (ft_on) ft_last = ft_now();
+#endif
 }
 
 static void end_of_frame(void)

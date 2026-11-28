@@ -44,9 +44,11 @@ static struct {
 
 static uint32_t genesis_rgb(uint16_t c);
 
+static uint32_t overlay_ver;   /* (every change of the overlays: lines drawn with them follow it) */
 void vdp_overlay(int slot, int x, int y, int w, int h, const uint8_t *pixels, const uint16_t colors[16])
 {
     int i;
+    overlay_ver++;
     if (slot < 0 || slot >= OVERLAYS) return;
     overlay[slot].x = x; overlay[slot].y = y; overlay[slot].w = w; overlay[slot].h = h;
     overlay[slot].px = pixels;
@@ -66,6 +68,7 @@ int vdp_overlay_get(int slot, int *x, int *y, int *w, int *h, const uint8_t **px
 void vdp_overlay_off(int slot)
 {
     if (slot >= 0 && slot < OVERLAYS) overlay[slot].on = 0;
+    overlay_ver++;
 }
 
 static void draw_overlays(uint32_t *fb, int line, int width)
@@ -88,10 +91,12 @@ static uint32_t genesis_rgb(uint16_t c)
     return (r << 16) | (g << 8) | b;
 }
 
+static uint32_t cram_ver32;   /* (vdp_cram_version, not wrapping) */
 static void update_palette(int i)
 {
     palette_rgb[i] = genesis_rgb(vdp_cram[i]);
     vdp_cram_version++;   /* (every change of the colours: copies of them follow it) */
+    cram_ver32++;
 }
 
 void vdp_reset(void)
@@ -180,10 +185,12 @@ uint32_t vdp_tile_ver[2048];
 int vdp_stats_on;
 
 static uint32_t vram_epoch;   /* (counts every write to VRAM: copies of the sprite table follow it) */
+static uint32_t vram_epoch_nosat;   /* (... but the sprite table's: lines drawn follow it, and their sprites) */
 
 void vdp_tiles_all_dirty(void)
 {
     vram_epoch++;
+    vram_epoch_nosat++;
     memset(vdp_tile_dirty, 1, sizeof vdp_tile_dirty);
     memset(vdp_tile_dirty_gpu, 1, sizeof vdp_tile_dirty_gpu);
 }
@@ -191,6 +198,7 @@ void vdp_tiles_all_dirty(void)
 void vdp_tile_written(uint32_t a)
 {
     vram_epoch++;
+    vram_epoch_nosat++;
     vdp_tile_dirty[(a & 0xFFFF) >> 5] = 1;
     vdp_tile_dirty_gpu[(a & 0xFFFF) >> 5] = 1;
     vdp_tile_ver[(a & 0xFFFF) >> 5]++;
@@ -206,6 +214,7 @@ static void stat_write(uint32_t a)
     vdp_tile_dirty_gpu[a >> 5] = 1;
     vdp_tile_ver[a >> 5]++;
     uint32_t hs = (uint32_t)(vdp_reg[13] & 0x3F) << 10;
+    if (!(a >= sat && a < sat + 0x280)) vram_epoch_nosat++;
     if (a >= sat && a < sat + 0x280) vdp_sat_changes++;
     else if (!(a >= hs && a < hs + 0x380 && !(vdp_reg[11] & 3))) vdp_vram_changes++;
     /* (the scroll table in full-screen scroll mode: not counted, its values are in
@@ -227,9 +236,19 @@ void vdp_frame_stats(uint32_t out[5])
 
 static void vram_write16(uint32_t a, uint32_t v)
 {
+    uint32_t w = a & 0xFFFE;
+    if (a & 1) v = ((v & 0xFF) << 8) | (v >> 8);  /* odd address writes byte-swapped */
+    v &= 0xFFFF;
+    /* (the same bytes again - the game copies its sprite table every frame: nothing
+     * changed, nothing to redo) */
+    if (vdp_vram[w] == (uint8_t)(v >> 8) && vdp_vram[w + 1] == (uint8_t)v) {
+#ifdef TJE_SAT_TRACE
+        stat_write(a);
+#endif
+        return;
+    }
     stat_write(a);
     a &= 0xFFFF;
-    if (a & 1) v = ((v & 0xFF) << 8) | (v >> 8);  /* odd address writes byte-swapped */
     a &= 0xFFFE;
     vdp_vram[a] = (uint8_t)(v >> 8);
     vdp_vram[a + 1] = (uint8_t)v;
@@ -541,6 +560,26 @@ static void sat_decode(uint32_t base, int width)
     sat_key_width = width;
 }
 
+/* What the sprites on a line are (render_sprites draws from these): the entries
+ * crossing it, in order, as far as render_sprites looks. */
+static uint32_t line_sprites_sig(int line, int width)
+{
+    uint32_t base = (width == 320) ? ((uint32_t)(vdp_reg[5] & 0x7E) << 9) : ((uint32_t)(vdp_reg[5] & 0x7F) << 9);
+    int perline = (width == 320) ? 20 : 16, k, onl = 0;
+    uint32_t h = 2166136261u;
+    sat_decode(base, width);
+    for (k = 0; k < sat_n; k++) {
+        const SatSprite *sp = &sat_list[k];
+        if (line >= sp->sy && line < sp->sy + sp->vs * 8) {
+            h = (h ^ (uint32_t)(uint16_t)sp->sy) * 16777619u;
+            h = (h ^ ((uint32_t)(uint16_t)sp->sx | (uint32_t)sp->hs << 16 | (uint32_t)sp->vs << 24)) * 16777619u;
+            h = (h ^ sp->attr) * 16777619u;
+            if (++onl > perline) break;
+        }
+    }
+    return h ^ (uint32_t)onl;
+}
+
 static void render_sprites(uint8_t *out, int line, int width)
 {
     uint32_t base = (width == 320) ? ((uint32_t)(vdp_reg[5] & 0x7E) << 9) : ((uint32_t)(vdp_reg[5] & 0x7F) << 9);
@@ -593,6 +632,19 @@ static void render_sprites(uint8_t *out, int line, int width)
 
 int (*vdp_line_wanted)(int line);
 int vdp_lines_skipped;
+
+/* Each line as last drawn: what it was drawn with. A line whose registers,
+ * scrolling, colours, VRAM and overlays are as they were is in the frame buffer
+ * already (menus and screens held still, the present list's rows). */
+static struct {
+    VdpLineState st;
+    uint32_t epoch, ovl, cram, spr;
+    uint16_t vs[40];
+    int width;
+    uint8_t valid;
+} line_cache[VDP_HEIGHT];
+int vdp_line_cache_hits;
+uint32_t vdp_line_gen[VDP_HEIGHT];   /* (counts each line's changes in the frame buffer) */
 
 int vdp_lines_alike(const VdpLineState *a, const VdpLineState *b)
 {
@@ -648,7 +700,28 @@ void vdp_render_line(int line)
     if (!(vdp_reg[1] & 0x40) || (clean_transitions && !frame_visible)) {
         st_off_lines++;
         for (x = 0; x < VDP_MAX_WIDTH; x++) fb[x] = bg;
+        line_cache[line].valid = 0;
+        vdp_line_gen[line]++;
         return;
+    }
+    {
+        /* (drawn already, from the same) */
+        typeof(line_cache[0]) *c = &line_cache[line];
+        uint32_t spr = line_sprites_sig(line, width);
+        if (c->valid && c->epoch == vram_epoch_nosat && c->spr == spr && c->ovl == overlay_ver && c->cram == cram_ver32 && c->width == width &&
+            vdp_lines_alike(&c->st, &vdp_lines[line]) && !memcmp(c->vs, vdp_vsram, sizeof c->vs)) {
+            vdp_line_cache_hits++;
+            return;
+        }
+        c->st = vdp_lines[line];
+        c->epoch = vram_epoch_nosat;
+        c->spr = spr;
+        c->ovl = overlay_ver;
+        c->cram = cram_ver32;
+        c->width = width;
+        memcpy(c->vs, vdp_vsram, sizeof c->vs);
+        c->valid = 1;
+        vdp_line_gen[line]++;
     }
     switch (hsmode) {
     case 0: hsaddr = hsbase; break;

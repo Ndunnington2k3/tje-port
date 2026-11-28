@@ -105,20 +105,64 @@ static uint8_t floor_words[2][19 * 26 * 2];
 static int floor_level[2] = {-1, -1}, floor_attr[2] = {-1, -1};
 static int floor_on[2];   /* the grid is right for the view being drawn */
 
+/* One 16 x 8 block of the grid, from its layout word: as level_cell, the cell
+ * tables read straight from the ROM a row at a time. */
+static void floor_block(int p, int bx, int by, uint32_t word, uint32_t attr)
+{
+    uint32_t t = word & 0xFF, h = (word & 0x1F00u) >> 8;
+    const uint8_t *blk = g_rom + BLOCK_CELLS + ((t & 0x7F) << 8), *edg = NULL;
+    int mirror = (t & 0x80) != 0, emirror = 0, sx, sy;
+    if (h) {
+        emirror = (h & 0x10) != 0;
+        edg = g_rom + EDGE_CELLS + ((emirror ? (h & 0x0F) - 1 : h - 1) << 8);
+    }
+    for (sy = 0; sy < 8; sy++) {
+        uint16_t *o = &floor_grid[p][(by + 1) * 8 + sy][(bx + 1) * 16];
+        const uint8_t *br = blk + sy * 32, *er = edg ? edg + sy * 32 : NULL;
+        if (!er) {
+            /* (no edge overlay: the block's row as it is, or mirrored) */
+            if (mirror) for (sx = 0; sx < 16; sx++) o[sx] = (uint16_t)(attr | ((((uint32_t)br[30 - 2 * sx] << 8) | br[31 - 2 * sx]) ^ 0x0800u));
+            else for (sx = 0; sx < 16; sx++) o[sx] = (uint16_t)(attr | ((uint32_t)br[2 * sx] << 8) | br[2 * sx + 1]);
+            continue;
+        }
+        for (sx = 0; sx < 16; sx++) {
+            uint32_t c = 0;
+            if (er) {
+                int k = (emirror ? 15 - sx : sx) * 2;
+                c = ((uint32_t)er[k] << 8) | er[k + 1];
+                if (c && emirror) c ^= 0x0800u;
+            }
+            if (!c) {
+                int k = (mirror ? 15 - sx : sx) * 2;
+                c = ((uint32_t)br[k] << 8) | br[k + 1];
+                if (mirror) c ^= 0x0800u;
+            }
+            o[sx] = (uint16_t)(attr | c);
+        }
+    }
+}
+
 static void floor_sync(uint32_t tiles, int level)
 {
     int p = tiles == EARL_LEVEL_TILES, full, bx, by, sx, sy;
     int attr = (int)rd16(CELL_ATTR);
     full = level != floor_level[p] || attr != floor_attr[p];
     if (full) {
-        for (sy = 0; sy < FLOOR_CH; sy++)
-            for (sx = 0; sx < FLOOR_CW; sx++) {
-                int bxx = sx >> 4, byy = sy >> 3;
-                if (bxx == 0 || bxx > 0x13 || byy == 0 || byy > 0x1A)
-                    floor_grid[p][sy][sx] = (uint16_t)level_cell(tiles, level, sx, sy);
-            }
+        /* (around the floor: the space pattern, or the attribute alone) */
         for (sy = 0; sy < 8; sy++)
             for (sx = 0; sx < 16; sx++) floor_space[p][sy][sx] = (uint16_t)level_cell(tiles, level, -16 + sx, -8 + sy);
+        for (sy = 0; sy < FLOOR_CH; sy++) {
+            int byy = sy >> 3;
+            const uint16_t *pat = floor_space[p][sy & 7];
+            uint16_t *row = floor_grid[p][sy];
+            if (byy == 0 || byy > 0x1A) {
+                for (sx = 0; sx < FLOOR_CW; sx += 16) memcpy(row + sx, pat, 16 * sizeof *row);
+            } else {
+                /* (block columns 0 and 20: the floor's blocks are 1-19) */
+                memcpy(row, pat, 16 * sizeof *row);
+                memcpy(row + 320, pat, 16 * sizeof *row);
+            }
+        }
         floor_level[p] = level;
         floor_attr[p] = attr;
     }
@@ -128,13 +172,27 @@ static void floor_sync(uint32_t tiles, int level)
             if (!full && floor_words[p][off] == (uint8_t)(w >> 8) && floor_words[p][off + 1] == (uint8_t)w) continue;
             floor_words[p][off] = (uint8_t)(w >> 8);
             floor_words[p][off + 1] = (uint8_t)w;
-            for (sy = 0; sy < 8; sy++)
-                for (sx = 0; sx < 16; sx++) {
-                    int cx = (bx + 1) * 16 + sx, cy = (by + 1) * 8 + sy;
-                    floor_grid[p][cy][cx] = (uint16_t)level_cell(tiles, level, cx, cy);
-                }
+            if ((w & 0x1F00u) == 0x1000u) {   /* (an edge number the tables have no entry for: as level_cell) */
+                for (sy = 0; sy < 8; sy++)
+                    for (sx = 0; sx < 16; sx++) {
+                        int cx = (bx + 1) * 16 + sx, cy = (by + 1) * 8 + sy;
+                        floor_grid[p][cy][cx] = (uint16_t)level_cell(tiles, level, cx, cy);
+                    }
+            } else floor_block(p, bx, by, w, (uint32_t)attr);
         }
     floor_on[p] = 1;
+#ifndef __PSP__
+    if (getenv("TJE_FLOOR_CHECK")) {
+        /* (tests) the grid against level_cell, cell by cell */
+        for (sy = 0; sy < FLOOR_CH; sy++)
+            for (sx = 0; sx < FLOOR_CW; sx++)
+                if (floor_grid[p][sy][sx] != (uint16_t)level_cell(tiles, level, sx, sy)) {
+                    fprintf(stderr, "floor check: cell %d,%d %04X, not %04X\n", sx, sy, floor_grid[p][sy][sx],
+                            (unsigned)level_cell(tiles, level, sx, sy));
+                    return;
+                }
+    }
+#endif
 }
 
 static inline uint32_t floor_cell(uint32_t tiles, int level, int cx, int cy)
@@ -1148,6 +1206,8 @@ static int holding;   /* frame_ok 4: the outside kept from the last gameplay fra
  * sprite-table entries down the list (its icons), so they are only right line by
  * line. */
 static uint32_t top_window_lines[VDP_HEIGHT][320];
+static uint32_t top_window_gen[VDP_HEIGHT], top_window_ver;   /* (the VDP line each holds; any of them changing) */
+static uint8_t top_window_have[VDP_HEIGHT];
 /* In split screen a player's menu (present list, shops...) is the window plane over
  * that player's half: how many lines of each half were window this frame. */
 static int half_window_lines[2];
@@ -1255,17 +1315,35 @@ void gameview_capture_stars(void)
     }
     if (have_stars && sig == last_sig) return;
     last_sig = sig;
-    for (ty = 0; ty < 32; ty++)
-        for (tx = 0; tx < 64; tx++) {
-            uint32_t ea = (base + (uint32_t)(ty * 64 + tx) * 2) & 0xFFFF;
-            uint32_t e = ((uint32_t)vdp_vram[ea] << 8) | vdp_vram[ea + 1];
-            for (y = 0; y < 8; y++) {
-                uint8_t px[8];
-                tile_row(px, e, y);
-                for (x = 0; x < 8; x++)
-                    star_pic[ty * 8 + y][tx * 8 + x] = (px[x] & PIX_OPAQUE) ? vdp_palette_rgb(px[x] & 0x3F) : backdrop;
+    {
+        /* (a sky repeats a few cells: each one drawn once, then copied) */
+        enum { NC = 256 };
+        static uint32_t cell_px[NC][8][8];
+        static int32_t cell_entry[NC];
+        uint32_t pal[64], one[8][8];
+        int used = 0;
+        for (x = 0; x < 64; x++) pal[x] = vdp_palette_rgb(x);
+        for (x = 0; x < NC; x++) cell_entry[x] = -1;
+        for (ty = 0; ty < 32; ty++)
+            for (tx = 0; tx < 64; tx++) {
+                uint32_t ea = (base + (uint32_t)(ty * 64 + tx) * 2) & 0xFFFF;
+                uint32_t e = ((uint32_t)vdp_vram[ea] << 8) | vdp_vram[ea + 1];
+                uint32_t k = (e * 2654435761u) >> 24, (*c)[8];
+                while (cell_entry[k] >= 0 && cell_entry[k] != (int32_t)e) k = (k + 1) & (NC - 1);
+                c = cell_px[k];
+                if (cell_entry[k] < 0 && used >= NC / 2) c = one;   /* (the table full enough: drawn each time) */
+                else if (cell_entry[k] < 0) used++;
+                if (c == one || cell_entry[k] < 0) {
+                    if (c != one) cell_entry[k] = (int32_t)e;
+                    for (y = 0; y < 8; y++) {
+                        uint8_t px[8];
+                        tile_row(px, e, y);
+                        for (x = 0; x < 8; x++) c[y][x] = (px[x] & PIX_OPAQUE) ? pal[px[x] & 0x3F] : backdrop;
+                    }
+                }
+                for (y = 0; y < 8; y++) memcpy(&star_pic[ty * 8 + y][tx * 8], c[y], sizeof c[y]);
             }
-        }
+    }
     have_stars = 1;
 }
 static uint32_t plane_pic[2][VDP_HEIGHT][320];   /* each plane alone (window in A), backdrop where clear */
@@ -1870,7 +1948,13 @@ static void gameview_line_frame(int line)
          * picture and nothing here reads them) */
         if ((nregions == 2 || g_gv_windows || !(vdp_reg[18] & 0x80) || (in_window && line < BOTTOM_LIST_END)) &&
             !(g_gv_windows && !wants_vdp_line_(line)))
-            memcpy(top_window_lines[line], vdp_framebuffer() + (size_t)line * VDP_FB_PITCH, sizeof top_window_lines[0]);
+            if (top_window_gen[line] != vdp_line_gen[line] || !top_window_have[line]) {
+                /* (only when the VDP drew the line anew) */
+                memcpy(top_window_lines[line], vdp_framebuffer() + (size_t)line * VDP_FB_PITCH, sizeof top_window_lines[0]);
+                top_window_gen[line] = vdp_line_gen[line];
+                top_window_have[line] = 1;
+                top_window_ver++;
+            }
     }
 }
 
@@ -1969,13 +2053,23 @@ static int frame_main(const uint32_t **pixels, int *width, int *height, int *pit
         }
         if (hold_list_overlays < VL_MAX_OVERLAYS) {
             VlOverlay *ov = &vl->overlays[hold_list_overlays];
+            /* (rows redone only when the VDP drew them anew: the GPU's copy kept
+             * while none changed) */
+            static uint32_t row_gen[VDP_HEIGHT], hold_ver;
+            static uint8_t row_kind[VDP_HEIGHT];   /* 0 not made, 1 skipped, 2 the VDP's */
             for (y = 0; y < VDP_HEIGHT; y++) {
                 uint32_t *o = hold_px + (size_t)y * 320;
                 const uint32_t *src = vdp_framebuffer() + (size_t)y * VDP_FB_PITCH;
-                if (hold_skip[y]) memset(o, 0, sizeof(uint32_t) * 320);
+                int kind = hold_skip[y] ? 1 : 2;
+                if (row_kind[y] == kind && (kind == 1 || row_gen[y] == vdp_line_gen[y])) continue;
+                if (kind == 1) memset(o, 0, sizeof(uint32_t) * 320);
                 else for (x = 0; x < 320; x++) o[x] = 0xFF000000u | src[x];
+                row_kind[y] = (uint8_t)kind;
+                row_gen[y] = vdp_line_gen[y];
+                hold_ver++;
             }
             memset(ov, 0, sizeof *ov);
+            ov->stamp = 0x02000000u | (hold_ver & 0x01FFFFFFu);
             ov->x = off_x;
             ov->y = off_y;
             ov->w = 320;
@@ -3743,14 +3837,20 @@ static void render_views_picture(void)
         static uint32_t bar[VDP_HEIGHT][320];
         vl_begin(&vlist, pic_w, pic_h);
         build_view_list(&vlist, 0, region[0].cam_x, region[0].cam_y, 0, VDP_HEIGHT, 0, 0, pic_w, pic_h, 1);
+        /* (the window's lines, stamped: the GPU's copy kept while none changed) */
+        ovl_stamp = 0x04000000u | (top_window_ver & 0x03FFFFFFu);
         if (top) vl_overlay(&vlist, (pic_w - 320) / 2, (pic_h - VDP_HEIGHT) / 2, 320, top, &top_window_lines[0][0], 320);
+        ovl_stamp = 0;
         if (win_to == VDP_HEIGHT && win_from > 0) {
             bar_h = hud_end - win_from;
             if (bar_h > 0 && bar_h <= VDP_HEIGHT) {
                 vl_status_bar(&vlist, win_from, hud_end, (pic_w - 320) / 2, pic_h - bar_h);
-                if (win_from < BOTTOM_LIST_END)   /* (Earl's list over it, as the VDP drew it) */
+                if (win_from < BOTTOM_LIST_END) {   /* (Earl's list over it, as the VDP drew it) */
+                    ovl_stamp = 0x04000000u | (top_window_ver & 0x03FFFFFFu);
                     vl_overlay(&vlist, (pic_w - 320) / 2, pic_h - bar_h, 320, BOTTOM_LIST_END - win_from,
                                &top_window_lines[win_from][0], 320);
+                    ovl_stamp = 0;
+                }
             }
             (void)bar;
         }
