@@ -359,6 +359,10 @@ static void plane_row(uint8_t *buf, int off, int x_from, int x_to, int screen_y,
         uint8_t px[8];
         int i;
         if (sx + 8 <= x_from || sx >= x_to) continue;
+        if (sx >= x_from && sx + 8 <= x_to) {   /* (the whole cell: straight in) */
+            tile_row(buf + sx + off, ((uint32_t)vdp_vram[ea] << 8) | vdp_vram[ea + 1], y & 7);
+            continue;
+        }
         tile_row(px, ((uint32_t)vdp_vram[ea] << 8) | vdp_vram[ea + 1], y & 7);
         for (i = 0; i < 8; i++)
             if (sx + i >= x_from && sx + i < x_to) buf[sx + i + off] = px[i];
@@ -1348,7 +1352,11 @@ void gameview_capture_stars(void)
 }
 static uint32_t plane_pic[2][VDP_HEIGHT][320];   /* each plane alone (window in A), backdrop where clear */
 
-static void bg_line(int line)
+static void bg_line_pics(int line, int planes);
+static void bg_line(int line) { bg_line_pics(line, 1); }
+
+/* (planes 0: bg_pic only - the border's rows - not each plane's picture) */
+static void bg_line_pics(int line, int planes)
 {
     static uint8_t a[GAMEVIEW_MAX_W], b[GAMEVIEW_MAX_W];
     uint32_t backdrop = vdp_palette_rgb(vdp_reg[7] & 0x3F);
@@ -1377,8 +1385,10 @@ static void bg_line(int line)
     }
     for (x = 0; x < 320; x++) {
         uint8_t pa = a[x], pb = b[x], c;
-        plane_pic[0][line][x] = (pa & PIX_OPAQUE) ? pal[pa & 0x3F] : backdrop;
-        plane_pic[1][line][x] = (pb & PIX_OPAQUE) ? pal[pb & 0x3F] : backdrop;
+        if (planes) {
+            plane_pic[0][line][x] = (pa & PIX_OPAQUE) ? pal[pa & 0x3F] : backdrop;
+            plane_pic[1][line][x] = (pb & PIX_OPAQUE) ? pal[pb & 0x3F] : backdrop;
+        }
         if ((pa & (PIX_OPAQUE | PIX_PRIO)) == (PIX_OPAQUE | PIX_PRIO)) c = pa;
         else if ((pb & (PIX_OPAQUE | PIX_PRIO)) == (PIX_OPAQUE | PIX_PRIO)) c = pb;
         else if (pa & PIX_OPAQUE) c = pa;
@@ -1682,6 +1692,39 @@ static void border_row(uint32_t *o, int w, int ox, int ry, int b)
         if ((h >> 8) & 1) sby = BH - 1 - sby;
         memcpy(o + x, &bg_pic[sby * 8 + yo][sbx * 8 + xo], sizeof(uint32_t) * (size_t)n);
         x += n;
+    }
+}
+
+/* The whole outside, as border_row draws it row by row: a block at a time (the
+ * block's source worked out once, its rows copied - border_row's 8-pixel copies
+ * and its hash for each of them were most of a new screen's time) */
+static void border_fill(uint32_t *out, int pitch, int w, int h, int ox, int oy, int b)
+{
+    int span = BW - 2 * b, by, bx;
+    int by0 = floor_div(-oy, 8), by1 = floor_div(h - 1 - oy, 8), bx0 = floor_div(-ox, 8), bx1 = floor_div(w - 1 - ox, 8);
+    for (by = by0; by <= by1; by++) {
+        int y0 = by * 8 + oy, y1 = y0 + 8, y;
+        if (y0 < 0) y0 = 0;
+        if (y1 > h) y1 = h;
+        for (bx = bx0; bx <= bx1; bx++) {
+            int x0 = bx * 8 + ox, x1 = x0 + 8, sbx, sby, n;
+            uint32_t hh;
+            if (by >= 0 && by < BH && bx >= 0 && bx < BW) continue;   /* (the inside) */
+            if (x0 < 0) x0 = 0;
+            if (x1 > w) x1 = w;
+            n = x1 - x0;
+            hh = mix((uint32_t)bx * 2654435761u ^ (uint32_t)by * 2246822519u);
+            sbx = b + (int)(hh % (uint32_t)span);
+            sby = (int)((hh >> 16) % (uint32_t)b);
+            if ((hh >> 8) & 1) sby = BH - 1 - sby;
+            for (y = y0; y < y1; y++) {
+                const uint32_t *src = &bg_pic[sby * 8 + (y - oy - by * 8)][sbx * 8 + (x0 - ox - bx * 8)];
+                uint32_t *o = out + (size_t)y * pitch + x0;
+                int i;
+                if (n == 8) { o[0] = src[0]; o[1] = src[1]; o[2] = src[2]; o[3] = src[3]; o[4] = src[4]; o[5] = src[5]; o[6] = src[6]; o[7] = src[7]; }
+                else for (i = 0; i < n; i++) o[i] = src[i];
+            }
+        }
     }
 }
 
@@ -3281,6 +3324,77 @@ static uint32_t ext_key(void)
     return h;
 }
 
+/* The screen's frame: the cells of its outermost ring of blocks (planes A - or
+ * the window - and B), as a set - where they are, and how many, left out (a menu
+ * screen's frame keeps its cells but the game strews its dots anew each time). */
+static struct { uint32_t key; int b; } frame_dec;   /* (the last decision worked out, and its frame) */
+static uint32_t ext_frame_key(void)
+{
+    enum { NS = 1024 };
+    static uint32_t set[NS];
+    static uint8_t used[NS];
+    static const int regs[] = {11, 12, 16, 17, 18};
+    uint32_t key = 0x9E3779B9u ^ (uint32_t)(pic_w * 1000 + pic_h), wbase = (uint32_t)(vdp_reg[3] & 0x3C) << 10;
+    int i, by, bx, k, n = 0;
+    for (i = 0; i < (int)(sizeof regs / sizeof regs[0]); i++) key = (key ^ vdp_reg[regs[i]]) * 16777619u;
+    memset(used, 0, sizeof used);
+    for (by = 0; by < BH; by++) {
+        for (k = 0; k < 2; k++) {
+            int line = by * 8 + k * 7, wfrom = 0, wto = 0;
+            int wv = (vdp_reg[18] & 0x1F) * 8, down = vdp_reg[18] & 0x80;
+            int wh = (vdp_reg[17] & 0x1F) * 16, right = vdp_reg[17] & 0x80;
+            if (down ? (line >= wv) : (line < wv)) { wfrom = 0; wto = 320; }
+            else if (wh) {
+                if (right) { wfrom = wh; wto = 320; } else { wfrom = 0; wto = wh; }
+            }
+            {
+                uint32_t base[2];
+                int pw[2], hs[2], y[2], pl;
+                for (pl = 0; pl < 2; pl++) {
+                    plane_line(line, pl, &base[pl], &pw[pl], &hs[pl], &y[pl]);
+                    /* (A's alignment on the blocks; B's, scrolling behind a frame, not) */
+                    if (!k && !by && !pl) key = (key ^ (uint32_t)(hs[pl] & 7) ^ (uint32_t)(y[pl] & 7) << 4) * 16777619u;
+                }
+                for (bx = 0; bx < BW; bx++) {
+                    uint32_t e[2], v[2];
+                    int nv = 2, win = bx * 8 >= wfrom && bx * 8 < wto, q;
+                    if (by != 0 && by != BH - 1 && bx != 0 && bx != BW - 1) { bx = BW - 2; continue; }
+                    for (pl = 0; pl < 2; pl++) {
+                        uint32_t ea = (!pl && win) ? (wbase + (uint32_t)((line >> 3) * 64 + bx) * 2) & 0xFFFF
+                                                   : (base[pl] + (uint32_t)((y[pl] >> 3) * pw[pl] + ((bx - (hs[pl] >> 3)) & (pw[pl] - 1))) * 2) & 0xFFFF;
+                        e[pl] = ((uint32_t)vdp_vram[ea] << 8) | vdp_vram[ea + 1];
+                        v[pl] = e[pl] | (uint32_t)pl << 16 | (uint32_t)(!pl && win) << 17;
+                    }
+                    {
+                        /* (B under a cell of A that is opaque everywhere - and on top of
+                         * it - can't show: left out) */
+                        const uint32_t *t = (const uint32_t *)&vdp_vram[(e[0] & 0x7FF) * 32];
+                        int opaque = 1, w;
+                        for (w = 0; w < 8 && opaque; w++) {
+                            uint32_t x = t[w];
+                            x |= x >> 1; x |= x >> 2;
+                            if ((x & 0x11111111u) != 0x11111111u) opaque = 0;
+                        }
+                        if (opaque && ((e[0] & 0x8000) || !(e[1] & 0x8000))) nv = 1;
+                    }
+                    for (q = 0; q < nv; q++) {
+                        uint32_t hh = mix(v[q]) & (NS - 1);
+                        while (used[hh] && set[hh] != v[q]) hh = (hh + 1) & (NS - 1);
+                        if (!used[hh]) {
+                            if (n >= NS / 2) return 0;   /* (too many to be a frame) */
+                            used[hh] = 1;
+                            set[hh] = v[q];
+                            n++;
+                            key += mix(v[q] ^ 0x5bd1e995u);   /* (a set: order and count left out) */
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return key ? key : 1;
+}
+
 static void ext_decide(void)
 {
     int pl;
@@ -3306,6 +3420,19 @@ static void ext_decide(void)
         }
     ext_dec.valid = 1;
     ext_dec.key = key;
+    {
+        /* (a new screen in the same frame as the last one decided with a border - the
+         * game's menus, new words on the same background: the same border, not
+         * worked out again) */
+        uint32_t fk = frame_dec.b ? ext_frame_key() : 0;
+        if (fk && fk == frame_dec.key && frame_dec.b) {
+            ext_dec.b = frame_dec.b;
+            ext_dec.px = ext_dec.py = 0;
+            ext_dec.fill = -1;
+            ext_dec.ra = ext_dec.rb = -1;
+            goto remember;
+        }
+    }
     hash_lines();
     memcpy(blocks, line_blocks[0], sizeof blocks);
     ext_dec.b = find_border();
@@ -3323,6 +3450,9 @@ static void ext_decide(void)
             if (ext_dec.px && ext_dec.py) ext_dec.fill = pl;
         }
     }
+    frame_dec.b = ext_dec.b;
+    frame_dec.key = ext_dec.b ? ext_frame_key() : 0;
+remember:
     seen[next_seen].key = key;
     seen[next_seen].b = ext_dec.b;
     seen[next_seen].px = ext_dec.px;
@@ -3548,7 +3678,7 @@ static int ext_border_overlays(ViewList *vl, int ox, int oy)
     last_top = vdp_lines[0];
     memcpy(last_reg, vdp_reg, sizeof last_reg);
     last_bottom = vdp_lines[VDP_HEIGHT - 1];
-    for (y = 0; y < b * 8; y++) { bg_line(y); bg_line(VDP_HEIGHT - 1 - y); }
+    for (y = 0; y < b * 8; y++) { bg_line_pics(y, 0); bg_line_pics(VDP_HEIGHT - 1 - y, 0); }
     for (y = 0; y < b * 8; y++)
         for (x = 0; x < 320; x++) {
             sum = (sum ^ bg_pic[y][x]) * 16777619u;
@@ -3556,8 +3686,7 @@ static int ext_border_overlays(ViewList *vl, int ox, int oy)
         }
     if (sum != last_sum || key != last_key) {
         gen++;
-        for (y = 0; y < vl->h; y++)
-            border_row(border_out + (size_t)y * GAMEVIEW_MAX_W, vl->w, ox, y - oy, b);
+        border_fill(border_out, GAMEVIEW_MAX_W, vl->w, vl->h, ox, oy, b);
         (void)span;
         last_sum = sum;
         last_key = key;

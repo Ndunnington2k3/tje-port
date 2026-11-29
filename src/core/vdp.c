@@ -838,6 +838,36 @@ void vdp_render_line(int line)
     if (!tile_lut_ready) tile_lut_init();
     /* (planes A and B, with the window, cover the whole line: only the sprites' buffer starts empty) */
     memset(ls, 0, sizeof ls);
+    if (win_from == 0 && win_to == width) {
+        /* (the window across the whole line - a present list, a menu: drawn first;
+         * plane B under it only if it can show - somewhere the window is clear, or
+         * B with priority over a window without) */
+        const uint32_t *w = (const uint32_t *)la;
+        uint32_t all = 0xFFFFFFFFu;
+        int i, need_b;
+        render_window(la, line, width, 0, width);
+        for (i = 0; i < width / 4; i++) all &= w[i];
+        need_b = (all & 0x80808080u) != 0x80808080u;
+        if (!need_b && (all & 0x40404040u) != 0x40404040u) {
+            /* (opaque, not all with priority: B's cells on this line, any with it?) */
+            int pw, ph, y, tx, c;
+            uint32_t base = (uint32_t)(vdp_reg[4] & 7) << 13, rowbase;
+            plane_dims(&pw, &ph);
+            if ((vdp_reg[11] >> 2) & 1) need_b = 1;   /* (columns scrolled apart: drawn) */
+            else {
+                y = (line + vdp_vsram[1]) & (ph * 8 - 1);
+                rowbase = base + (uint32_t)((y >> 3) * pw) * 2;
+                tx = (-1 - (hsb >> 3)) & (pw - 1);
+                for (c = -1; c <= width / 8 && !need_b; c++, tx = (tx + 1) & (pw - 1)) {
+                    uint32_t ea = (rowbase + (uint32_t)tx * 2) & 0xFFFF;
+                    REC_EA(ea);
+                    if (vdp_vram[ea] & 0x80) need_b = 1;
+                }
+            }
+        }
+        if (need_b) render_plane(lb, line, width, (uint32_t)(vdp_reg[4] & 7) << 13, hsb, 1, 0, width);
+        else memset(lb_, 0, sizeof lb_);
+    } else {
     render_plane(lb, line, width, (uint32_t)(vdp_reg[4] & 7) << 13, hsb, 1, 0, width);
     if (win_to > win_from) {
         render_plane(la, line, width, (uint32_t)(vdp_reg[2] & 0x38) << 10, hsa, 0, 0, win_from);
@@ -845,6 +875,7 @@ void vdp_render_line(int line)
         render_window(la, line, width, win_from, win_to);
     } else {
         render_plane(la, line, width, (uint32_t)(vdp_reg[2] & 0x38) << 10, hsa, 0, 0, width);
+    }
     }
     spr_x0 = width;
     spr_x1 = 0;
