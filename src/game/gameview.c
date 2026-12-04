@@ -4322,9 +4322,16 @@ static struct { int open, sel, ask; } soft_pause[2];
 
 int gameview_soft_pause_open(int player) { return soft_pause[player & 1].open; }
 
+#define SWALLOWED (PAD_A | PAD_B | PAD_C | PAD_START)   /* (not the d-pad: walking goes on) */
+
 void gameview_map_input(uint16_t pad[2])
 {
     static uint16_t prev[2];
+    /* Buttons held when this player's soft pause or map took or gave back the
+     * controller: kept from the game until released, so that a button still held
+     * is not news to it (A choosing "resume" used the present the list showed;
+     * B closing the map opened the list) - as the game's own pause does. */
+    static uint16_t swallow[2];
     extern int g_in_game;
     /* (from game memory and the input only: both machines of a network game decide
      * the same) */
@@ -4333,7 +4340,8 @@ void gameview_map_input(uint16_t pad[2])
         int c = PAD_OF(p);   /* (the player's controller) */
         uint16_t now = pad[c], down = (uint16_t)(now & ~prev[p]);
         prev[p] = now;
-        if (!playing || !player_in_game(p)) { map_open[p] = 0; soft_pause[p].open = 0; continue; }
+        swallow[p] &= now;
+        if (!playing || !player_in_game(p)) { map_open[p] = 0; soft_pause[p].open = 0; swallow[p] = 0; continue; }
         if (soft_pause[p].open) {
             int n = 2;
             if (down & PAD_UP) soft_pause[p].sel = (soft_pause[p].sel + n - 1) % n;
@@ -4353,6 +4361,7 @@ void gameview_map_input(uint16_t pad[2])
                 } else { soft_pause[p].ask = 0; soft_pause[p].sel = 1; }
             }
             pad[c] = 0;   /* (the character waits) */
+            swallow[p] = now & SWALLOWED;
             continue;
         }
         if (down & PAD_START) {
@@ -4362,18 +4371,21 @@ void gameview_map_input(uint16_t pad[2])
             soft_pause[p].ask = 0;
             map_open[p] = 0;
             pad[c] = 0;
+            swallow[p] = now & SWALLOWED;
             continue;
         }
-        pad[c] &= (uint16_t)~PAD_START;
+        pad[c] &= (uint16_t)~(PAD_START | swallow[p]);
         if (map_open[p]) {
             if (down & (PAD_C | PAD_B)) map_open[p] = 0;
             pad[c] = 0;   /* (the character waits) */
+            swallow[p] = now & SWALLOWED;
             continue;
         }
         if (!rd8(MENU_FLAG(p))) {
             if (down & PAD_C) {
                 map_open[p] = 1;
                 map_tick = 0;
+                swallow[p] = now & SWALLOWED;
             }
             pad[c] &= (uint16_t)~PAD_C;   /* (never the game's map: it would stop the game) */
         }
