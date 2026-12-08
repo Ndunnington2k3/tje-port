@@ -12,7 +12,10 @@
  * Nightmare!: each floor gets the earthlings of the floor three above it (floor 1
  * too), all 20 places filled; earthlings got rid of come back - when the floor is
  * entered again, and after about a minute on it; bad presents a third more likely;
- * falling from floor 17 or above drops two floors.
+ * falling from floor 17 or above drops two floors; hula girls keep you dancing twice
+ * as long; Earl walks a little slower (a sixteenth); bees are an eighth faster and
+ * the nerd herd a third; a mailbox that is really a monster twitches a quarter as
+ * often; a sleeping earthling wakes from half as far again.
  * Original is the game as it was: every routine here then runs the original
  * translation, untouched.
  */
@@ -24,7 +27,7 @@
 
 #define DIFF_MODE            0xFFF000u   /* (unused RAM, see above) */
 #define DIFF_RESPAWN         0xFFF010u   /* 2 x 20 words: earthling places' time gone */
-#define DIFF_TICKS           0xFFF060u   /* word: ProcessEarthlings calls (the respawn clock) */
+#define DIFF_TWITCHES        0xFFF060u   /* word: monster mailbox twitches (a quarter shown) */
 
 #define TOEJAMS_LIVES        0xFFA248u
 #define TOEJAMS_HEALTH       0xFFA252u
@@ -68,7 +71,7 @@ void difficulty_set(int mode)
 {
     wr8(DIFF_MODE, (uint32_t)mode);
     memset(&g_ram[DIFF_RESPAWN & 0xFFFFu], 0, 2 * PLACES * 2);
-    wr16(DIFF_TICKS, 0);
+    wr16(DIFF_TWITCHES, 0);
 }
 
 const char *difficulty_name(int mode)
@@ -386,4 +389,162 @@ void f_0143B6(void)
     if (falling && difficulty() == DIFF_NIGHTMARE && floor >= FALL_TWO_FROM &&
         (who == 0xFFA25Au || who == 0xFFA2DAu) && (int8_t)rd8(who + 0x4C) == floor)
         wr8(who + 0x4C, (uint32_t)(floor - 1));
+}
+
+/* ---- Nightmare!: earthlings and Earl ---------------------------------------------- */
+
+#define ACTORS          0xFFA25Au      /* $80 bytes each: ToeJam, Earl, then the rest */
+#define EARL            0xFFA2DAu
+#define ACTOR_LIST      0xFFD938u      /* first actor that moves; next at +$5A */
+#define HULA_DANCE      0xFFE1B2u      /* per player: frames left dancing */
+#define MAIL_MODES      0xFFE226u      /* 2 x 6 bytes: a floor's mailbox (byte 1: floor) */
+#define HULA_DANCE_SET  0x1C           /* what HulaAbility sets */
+
+#define EARL_SPEED_NUM  15             /* Earl's walking speed x15/16 */
+#define EARL_SPEED_DEN  16
+#define HULA_TIMES      2
+#define SLEEP_RANGE     9              /* a sleeper's wake distance^2 $400 -> $900 (x1.5) */
+
+/* the actor's earthling (its place in EARTHLINGS_IN_LEVEL), or 0 */
+static uint32_t actor_earthling(uint32_t a)
+{
+    uint32_t e = rd32(a + 0x4E), off;
+    if (e < EARTHLINGS_IN_LEVEL || e >= EARTHLINGS_IN_LEVEL + 2 * SET_SIZE) return 0;
+    off = (e - EARTHLINGS_IN_LEVEL) % SET_SIZE;
+    if (off % PLACE_SIZE || rd8(e + 1) == 0 || ACTORS + 0x80u * rd8(e + 1) != a) return 0;
+    return e;
+}
+
+static void speed_of(int kind, int *num, int *den)
+{
+    *num = *den = 1;
+    if (kind == 0x06 || kind == 0x16) { *num = 9; *den = 8; }        /* bees */
+    else if (kind == 0x0C) { *num = 4; *den = 3; }                   /* nerd herd */
+}
+
+static int16_t unscale(int16_t now, int16_t was, int16_t scaled, int num, int den)
+{
+    if (now == scaled) return was;           /* (untouched) */
+    return (int16_t)((int32_t)now * den / num);   /* (stopped, turned back, pushed) */
+}
+
+/* ProcessMovement: bees and the nerd herd cover more ground for the same velocity */
+TJE_OVERRIDE(0x00E402)
+void f_00E402_ProcessMovement(void)
+{
+    struct { uint32_t a; int num, den; int16_t vx, vy, sx, sy; } m[48];
+    int n = 0, i;
+    if (difficulty() != DIFF_NIGHTMARE) { orig_f_00E402_ProcessMovement(); return; }
+    {
+        uint32_t a = rd32(ACTOR_LIST);
+        int guard = 0;
+        for (; a && guard < 64 && n < 48; a = rd32(a + 0x5A), guard++) {
+            uint32_t e = actor_earthling(a);
+            int num, den;
+            if (!e) continue;
+            speed_of(rd8(e), &num, &den);
+            if (num == den) continue;
+            m[n].a = a; m[n].num = num; m[n].den = den;
+            m[n].vx = (int16_t)rd16(a + 6); m[n].vy = (int16_t)rd16(a + 8);
+            m[n].sx = (int16_t)((int32_t)m[n].vx * num / den);
+            m[n].sy = (int16_t)((int32_t)m[n].vy * num / den);
+            wr16(a + 6, (uint16_t)m[n].sx);
+            wr16(a + 8, (uint16_t)m[n].sy);
+            n++;
+        }
+    }
+    orig_f_00E402_ProcessMovement();
+    for (i = 0; i < n; i++) {
+        uint32_t a = m[i].a;
+        wr16(a + 6, (uint16_t)unscale((int16_t)rd16(a + 6), m[i].vx, m[i].sx, m[i].num, m[i].den));
+        wr16(a + 8, (uint16_t)unscale((int16_t)rd16(a + 8), m[i].vy, m[i].sy, m[i].num, m[i].den));
+    }
+}
+
+/* LOC_0000F262 (walking: velocity from the d-pad, the only caller LOC_0000EFEC): Earl's
+ * a little slower - on roads, ice and land alike */
+TJE_OVERRIDE(0x00F262)
+void f_00F262(void)
+{
+    uint32_t vx_at = R.a[7] + 4 + 4 * 4, vy_at = R.a[7] + 4 + 4 * 5, vx, vy;
+    if (difficulty() != DIFF_NIGHTMARE || ARG_L(0) != EARL) { orig_f_00F262(); return; }
+    vx = rd32(vx_at); vy = rd32(vy_at);
+    wr32(vx_at, (uint32_t)((int32_t)(int16_t)vx * EARL_SPEED_NUM / EARL_SPEED_DEN));
+    wr32(vy_at, (uint32_t)((int32_t)(int16_t)vy * EARL_SPEED_NUM / EARL_SPEED_DEN));
+    orig_f_00F262();
+    wr32(vx_at, vx); wr32(vy_at, vy);
+}
+
+/* HulaAbility: the dance it starts lasts twice as long (it only ever writes HULA_DANCE) */
+TJE_OVERRIDE(0x01B3A0)
+void f_01B3A0_HulaAbility(void)
+{
+    int p = (int16_t)(ARG_L(0) & 0xFFFF);
+    uint32_t at = HULA_DANCE + (uint32_t)p;
+    uint8_t was;
+    if (difficulty() != DIFF_NIGHTMARE || (p != 0 && p != 1)) { orig_f_01B3A0_HulaAbility(); return; }
+    was = (uint8_t)rd8(at);
+    wr8(at, 0x7F);                                   /* (to see whether it set it) */
+    orig_f_01B3A0_HulaAbility();
+    if (rd8(at) == HULA_DANCE_SET) wr8(at, HULA_DANCE_SET * HULA_TIMES);
+    else if (rd8(at) == 0x7F) wr8(at, was);
+}
+
+/* MailOrderAbility: a monster mailbox's idle twitch (a 1-in-256 chance each time while
+ * nobody's near) - three in four are undone the moment they start, so it gives
+ * itself away a quarter as often. Waking for a player close by is untouched. */
+TJE_OVERRIDE(0x02112C)
+void f_02112C_MailOrderAbility(void)
+{
+    uint32_t e = ARG_L(1), modes, actor = 0;
+    uint8_t rec[PLACE_SIZE], act[0x80];
+    int monster, i;
+    if (difficulty() != DIFF_NIGHTMARE) { orig_f_02112C_MailOrderAbility(); return; }
+    modes = rd8(MAIL_MODES + 1) == rd8(e + 2) ? MAIL_MODES : MAIL_MODES + 6;
+    monster = rd8(modes) == 1 && rd8(e + 3) == 0 && rd8(e + 1) != 0;
+    if (monster) {
+        actor = ACTORS + 0x80u * rd8(e + 1);
+        for (i = 0; i < PLACE_SIZE; i++) rec[i] = (uint8_t)rd8(e + (uint32_t)i);
+        for (i = 0; i < 0x80; i++) act[i] = (uint8_t)rd8(actor + (uint32_t)i);
+    }
+    orig_f_02112C_MailOrderAbility();
+    if (monster && rd8(e + 3) == 1) {                /* (0 -> 1: the twitch; waking is 3) */
+        uint16_t t = (uint16_t)(rd16(DIFF_TWITCHES) + 1);
+        wr16(DIFF_TWITCHES, t);
+        if (t & 3) {
+            for (i = 0; i < PLACE_SIZE; i++) wr8(e + (uint32_t)i, rec[i]);
+            for (i = 0; i < 0x80; i++) wr8(actor + (uint32_t)i, act[i]);
+        }
+    }
+}
+
+/* LOC_0001A9DE (does an earthling see a player, and which way to go): a sleeper (actor
+ * state 2) uses a fixed distance^2 of $400 there; in Nightmare it's given the awake
+ * path with a range of SLEEP_RANGE instead, its state put back for LOC_0001AE50 (what
+ * a sleeper notices) so only the distance changes. */
+static uint32_t sleeper;
+
+TJE_OVERRIDE(0x01A9DE)
+void f_01A9DE(void)
+{
+    uint32_t a = ARG_L(0), range_at = R.a[7] + 4 + 4 * 1, range;
+    if (difficulty() != DIFF_NIGHTMARE || rd8(a + 0x4B) != 2 || sleeper) { orig_f_01A9DE(); return; }
+    range = rd32(range_at);
+    sleeper = a;
+    wr8(a + 0x4B, 0xFE);
+    wr32(range_at, SLEEP_RANGE);
+    orig_f_01A9DE();
+    wr32(range_at, range);
+    wr8(a + 0x4B, 2);
+    sleeper = 0;
+}
+
+TJE_OVERRIDE(0x01AE50)
+void f_01AE50(void)
+{
+    uint32_t a = ARG_L(0);
+    if (!sleeper || a != sleeper) { orig_f_01AE50(); return; }
+    wr8(a + 0x4B, 2);
+    orig_f_01AE50();
+    wr8(a + 0x4B, 0xFE);
 }
