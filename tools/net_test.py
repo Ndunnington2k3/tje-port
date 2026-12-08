@@ -55,7 +55,7 @@ def log_has(d, name, text):
 
 
 def run(sc, exe, rom, d):
-    frames = 5000
+    frames = int(os.environ.get('NET_FRAMES', '5000'))   # (longer: NET_FRAMES)
     env = {}
     jargs = []
     if sc == 'loss':
@@ -71,8 +71,8 @@ def run(sc, exe, rom, d):
         frames = 7000
     hargs = []
     if sc == 'nightmare':
-        hargs = ['--dumpram', '4900:' + os.path.join(d, 'host_ram.bin')]
-        jargs = ['--dumpram', '4900:' + os.path.join(d, 'join_ram.bin')]
+        hargs = ['--dumpram', '%d:' % (frames - 100) + '' + os.path.join(d, 'host_ram.bin')]
+        jargs = ['--dumpram', '%d:' % (frames - 100) + '' + os.path.join(d, 'join_ram.bin')]
     h = start(exe, rom, 'host', (HOST_NIGHTMARE if sc == 'nightmare' else HOST) + hargs + ['--frames', str(frames + (1800 if sc == 'rejoin' else 0)), '--random', '3', '--random-from', '3500'], env, d)
     time.sleep(1)
     j = start(exe, rom, 'join', JOIN + ['--random', '5', '--random-from', '3500'] + (jargs if 'frames' in ' '.join(jargs) else ['--frames', str(frames)] + jargs), env, d)

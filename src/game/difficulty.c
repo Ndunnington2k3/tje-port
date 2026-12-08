@@ -15,7 +15,10 @@
  * falling from floor 17 or above drops two floors; hula girls keep you dancing twice
  * as long; Earl walks a little slower (a sixteenth); bees are an eighth faster and
  * the nerd herd a third; a mailbox that is really a monster twitches a quarter as
- * often; a sleeping earthling wakes from half as far again.
+ * often; a sleeping earthling wakes from half as far again, and sees through
+ * sneaking up close; promotions take a quarter more points; the hot tub heals at
+ * half the rate; mail-order presents cost two bucks more and the wiseman's
+ * identifying three bucks, not two; the mole takes two presents.
  * Original is the game as it was: every routine here then runs the original
  * translation, untouched.
  */
@@ -28,6 +31,7 @@
 #define DIFF_MODE            0xFFF000u   /* (unused RAM, see above) */
 #define DIFF_RESPAWN         0xFFF010u   /* 2 x 20 words: earthling places' time gone */
 #define DIFF_TWITCHES        0xFFF060u   /* word: monster mailbox twitches (a quarter shown) */
+#define DIFF_HOTTUB          0xFFF062u   /* per player: hot tub heals, every other one undone */
 
 #define TOEJAMS_LIVES        0xFFA248u
 #define TOEJAMS_HEALTH       0xFFA252u
@@ -72,6 +76,7 @@ void difficulty_set(int mode)
     wr8(DIFF_MODE, (uint32_t)mode);
     memset(&g_ram[DIFF_RESPAWN & 0xFFFFu], 0, 2 * PLACES * 2);
     wr16(DIFF_TWITCHES, 0);
+    wr16(DIFF_HOTTUB, 0);
 }
 
 const char *difficulty_name(int mode)
@@ -111,6 +116,7 @@ void f_00B878_GetScoreForPromo(void)
 {
     orig_f_00B878_GetScoreForPromo();
     if (difficulty() == DIFF_CHILL) R.d[0] = (uint32_t)(int32_t)((int16_t)R.d[0] * 2 / 3);
+    else if (difficulty() == DIFF_NIGHTMARE) R.d[0] = (uint32_t)(int32_t)((int16_t)R.d[0] * 5 / 4);
 }
 
 /* CheckPromotionScore: a promotion fills the energy (as a new life does) */
@@ -404,6 +410,8 @@ void f_0143B6(void)
 #define EARL_SPEED_DEN  16
 #define HULA_TIMES      2
 #define SLEEP_RANGE     9              /* a sleeper's wake distance^2 $400 -> $900 (x1.5) */
+#define SNEAK_SEEN      0x240          /* ...and a sneaker within distance^2 $240 (3/4 of the
+                                        * original wake distance) is noticed too */
 
 /* the actor's earthling (its place in EARTHLINGS_IN_LEVEL), or 0 */
 static uint32_t actor_earthling(uint32_t a)
@@ -539,12 +547,99 @@ void f_01A9DE(void)
     sleeper = 0;
 }
 
+/* LOC_0001AE50 (earthling, player): 1 if the earthling can notice the player. A sleeper
+ * misses one who sneaks (or stands still); in Nightmare not one sneaking up close. */
 TJE_OVERRIDE(0x01AE50)
 void f_01AE50(void)
 {
-    uint32_t a = ARG_L(0);
+    uint32_t a = ARG_L(0), pl = ARG_L(1);
     if (!sleeper || a != sleeper) { orig_f_01AE50(); return; }
     wr8(a + 0x4B, 2);
     orig_f_01AE50();
     wr8(a + 0x4B, 0xFE);
+    if (R.d[0] == 0 && (rd32(pl + 0x52) & 8)) {      /* (sneaking) */
+        int32_t dx = ((int32_t)(int16_t)rd16(pl) - (int16_t)rd16(a)) >> 2;
+        int32_t dy = ((int32_t)(int16_t)rd16(pl + 2) - (int16_t)rd16(a + 2)) >> 2;
+        if (dx * dx + dy * dy < SNEAK_SEEN) R.d[0] = 1;
+    }
+}
+
+/* HottubAbility: it heals a point a call once you've sat a moment - every other one is
+ * taken back */
+TJE_OVERRIDE(0x023D92)
+void f_023D92_HottubAbility(void)
+{
+    int p = (int16_t)(ARG_L(0) & 0xFFFF);
+    uint8_t was;
+    if (difficulty() != DIFF_NIGHTMARE || (p != 0 && p != 1)) { orig_f_023D92_HottubAbility(); return; }
+    was = (uint8_t)rd8(TOEJAMS_HEALTH + (uint32_t)p);
+    orig_f_023D92_HottubAbility();
+    if ((uint8_t)rd8(TOEJAMS_HEALTH + (uint32_t)p) == (uint8_t)(was + 1)) {
+        uint32_t t = DIFF_HOTTUB + (uint32_t)p;
+        wr8(t, rd8(t) ^ 1);
+        if (!(rd8(t) & 1)) wr8(TOEJAMS_HEALTH + (uint32_t)p, was);
+    }
+}
+
+/* SetMailOrderPresents (player, floor): prices 3-5 bucks -> 5-7 */
+#define MAIL_PRICES  0xFF9380u          /* 3 a player */
+TJE_OVERRIDE(0x008E44)
+void f_008E44_SetMailOrderPresents(void)
+{
+    int p = (int16_t)(ARG_L(0) & 0xFFFF), i;
+    orig_f_008E44_SetMailOrderPresents();
+    if (difficulty() != DIFF_NIGHTMARE || (p != 0 && p != 1)) return;
+    for (i = 0; i < 3; i++) {
+        uint32_t at = MAIL_PRICES + 3u * (uint32_t)p + (uint32_t)i;
+        wr8(at, rd8(at) + 2);
+    }
+}
+
+/* LOC_00009D0E (the wiseman identifying the present at the cursor, for 2 bucks): 3.
+ * With exactly 2 he says no, as with too few. */
+#define TOEJAMS_CASH  0xFFA24Au
+#define TOEJAMS_INV   0xFFDAC2u
+TJE_OVERRIDE(0x009D0E)
+void f_009D0E(void)
+{
+    int p = (int16_t)(ARG_L(0) & 0xFFFF);
+    uint32_t cash = TOEJAMS_CASH + (uint32_t)p;
+    int8_t was;
+    if (difficulty() != DIFF_NIGHTMARE || (p != 0 && p != 1)) { orig_f_009D0E(); return; }
+    was = (int8_t)rd8(cash);
+    if (was == 2) {
+        wr8(cash, 1);
+        orig_f_009D0E();
+        wr8(cash, 2);
+        return;
+    }
+    orig_f_009D0E();
+    if ((int8_t)rd8(cash) == was - 2) wr8(cash, (uint32_t)(uint8_t)(was - 3));
+}
+
+/* DoMoleAbility (mole, player): it takes a present (thrown out, as ever) - and in
+ * Nightmare a second, which is gone. Chosen as the first was: the game's pregenerated
+ * random numbers, taken in turn, the last present moved into the gap. */
+#define PREGEN_RANDOMS  0xFF916Au
+#define PREGEN_AT       0xFF91E0u
+TJE_OVERRIDE(0x021F30)
+void f_021F30_DoMoleAbility(void)
+{
+    int p = (int16_t)(ARG_L(1) & 0xFFFF), n, k, r;
+    uint32_t inv;
+    if (difficulty() != DIFF_NIGHTMARE || (p != 0 && p != 1)) { orig_f_021F30_DoMoleAbility(); return; }
+    inv = TOEJAMS_INV + 16u * (uint32_t)p;
+    for (n = 0; n < 16 && (int8_t)rd8(inv + (uint32_t)n) >= 0; n++) ;
+    orig_f_021F30_DoMoleAbility();
+    if (n < 2) return;                               /* (nothing taken, or now none left) */
+    for (n = 0; n < 16 && (int8_t)rd8(inv + (uint32_t)n) >= 0; n++) ;
+    if (n == 0) return;
+    k = n - 1;                                       /* (the last) */
+    if (k > 0) {
+        int i = rd16(PREGEN_AT) == 0x3A ? 0 : rd16(PREGEN_AT) + 1;
+        wr16(PREGEN_AT, (uint32_t)i);
+        r = (int)(rd16(PREGEN_RANDOMS + 2u * (uint32_t)i) % (uint32_t)(k + 1));
+    } else r = 0;
+    if (r < k) wr8(inv + (uint32_t)r, rd8(inv + (uint32_t)k));
+    wr8(inv + (uint32_t)k, 0xFF);
 }
